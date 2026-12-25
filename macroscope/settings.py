@@ -50,6 +50,10 @@ class Layer:
     signal: Hotkey | None
     layout: str
     rows: tuple[tuple[PadKey | None, ...], ...]
+    virtual_id: str | None = None
+
+
+LayerAction = int | Literal["show", "next_virtual"]
 
 
 @dataclass(frozen=True)
@@ -59,17 +63,25 @@ class Config:
     show_duration_ms: int
     layer_duration_ms: int
     layers: tuple[Layer, ...]
+    next_virtual_hotkey: Hotkey | None = None
 
-    def bindings(self) -> dict[Hotkey, int | None]:
-        """Map shortcut to layer index, or None for the show shortcut."""
-        result: dict[Hotkey, int | None] = {
+    def bindings(self) -> dict[Hotkey, LayerAction]:
+        result: dict[Hotkey, LayerAction] = {
             layer.signal: index
             for index, layer in enumerate(self.layers)
             if layer.signal is not None
         }
         if self.show_hotkey is not None:
-            result[self.show_hotkey] = None
+            result[self.show_hotkey] = "show"
+        if self.next_virtual_hotkey is not None:
+            result[self.next_virtual_hotkey] = "next_virtual"
         return result
+
+    def first_physical(self) -> int:
+        return next(index for index, layer in enumerate(self.layers) if layer.virtual_id is None)
+
+    def virtual_options(self) -> tuple[tuple[str, str], ...]:
+        return tuple((layer.virtual_id, layer.name) for layer in self.layers if layer.virtual_id is not None)
 
 
 def parse_chord(value: object, field: str) -> Hotkey | None:
@@ -134,6 +146,15 @@ def _layer(value: object, index: int) -> Layer:
     if not isinstance(name, str) or not name.strip():
         raise ValueError(f"Layer {index + 1} needs a name.")
     name = name.strip()
+    kind = value.get("kind", "physical")
+    if kind not in ("physical", "virtual"):
+        raise ValueError(f"{name}: choose a Physical or Virtual layer.")
+    virtual_id = None
+    if kind == "virtual":
+        identifier = value.get("virtual_id")
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError(f"{name} needs a virtual layer ID.")
+        virtual_id = identifier.strip()
     signal = parse_hotkey(value.get("signal", ""), f"{name} switch shortcut")
     layout = value.get("layout")
     if not isinstance(layout, str):
@@ -145,13 +166,16 @@ def _layer(value: object, index: int) -> Layer:
         raise ValueError(f"{name} needs at least one key.")
     if len(rows) > 12 or max(map(len, rows)) > 12:
         raise ValueError(f"{name}: use at most 12 rows and 12 columns.")
-    return Layer(name, signal, layout, rows)
+    return Layer(name, signal, layout, rows, virtual_id)
 
 
 def config_from_dict(raw: object) -> Config:
     if not isinstance(raw, dict):
         raise ValueError("Settings must be a JSON object.")
     hotkey = parse_hotkey(raw.get("show_hotkey", ""), "Show shortcut")
+    cycle = parse_hotkey(raw.get("next_virtual_hotkey", ""), "Next virtual layer shortcut")
+    if cycle is not None and cycle == hotkey:
+        raise ValueError(f"Next virtual layer: {cycle} is already used by the show shortcut.")
     mode = raw.get("show_mode")
     if mode not in ("timed", "hold"):
         raise ValueError("Show mode must be timed or hold.")
@@ -161,19 +185,28 @@ def config_from_dict(raw: object) -> Config:
     if not isinstance(raw_layers, list) or not raw_layers:
         raise ValueError("Add at least one layer.")
     names = set()
+    virtual_ids = set()
     bindings = {hotkey: "the show shortcut"} if hotkey is not None else {}
+    if cycle is not None:
+        bindings[cycle] = "the next virtual layer shortcut"
     layers = []
     for index, value in enumerate(raw_layers):
         layer = _layer(value, index)
         if layer.name.casefold() in names:
             raise ValueError(f"Layer name {layer.name!r} is already in use.")
         names.add(layer.name.casefold())
+        if layer.virtual_id is not None:
+            if layer.virtual_id in virtual_ids:
+                raise ValueError(f"{layer.name}: virtual layer ID is already in use.")
+            virtual_ids.add(layer.virtual_id)
         if layer.signal is not None:
             if layer.signal in bindings:
                 raise ValueError(f"{layer.name}: {layer.signal} is already used by {bindings[layer.signal]}.")
             bindings[layer.signal] = layer.name
         layers.append(layer)
-    return Config(hotkey, mode, duration, layer_duration, tuple(layers))
+    if len(virtual_ids) == len(layers):
+        raise ValueError("Add at least one Physical layer to start in and return to.")
+    return Config(hotkey, mode, duration, layer_duration, tuple(layers), cycle)
 
 
 def config_to_dict(config: Config) -> dict:
@@ -182,8 +215,13 @@ def config_to_dict(config: Config) -> dict:
         "show_mode": config.show_mode,
         "show_duration_ms": config.show_duration_ms,
         "layer_duration_ms": config.layer_duration_ms,
+        "next_virtual_hotkey": str(config.next_virtual_hotkey or ""),
         "layers": [
-            {"name": layer.name, "signal": str(layer.signal or ""), "layout": layer.layout}
+            {
+                "name": layer.name, "signal": str(layer.signal or ""), "layout": layer.layout,
+                "kind": "virtual" if layer.virtual_id is not None else "physical",
+                "virtual_id": layer.virtual_id,
+            }
             for layer in config.layers
         ],
     }

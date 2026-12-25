@@ -17,9 +17,13 @@ def open_macros(
     on_save: Callable[[tuple[Macro, ...]], None],
     get_devices: Callable[[], tuple[HidDevice, ...]],
     on_listen: Callable[[str | None], None],
+    *,
+    virtual_layers: tuple[tuple[str, str], ...] = (),
 ) -> MacroEditor:
     """Open an independent editor; the caller owns persistence and execution."""
-    return MacroEditor(root, macros, on_save, get_devices, on_listen)
+    return MacroEditor(
+        root, macros, on_save, get_devices, on_listen, virtual_layers=virtual_layers
+    )
 
 
 class MacroEditor:
@@ -30,6 +34,8 @@ class MacroEditor:
         on_save: Callable[[tuple[Macro, ...]], None],
         get_devices: Callable[[], tuple[HidDevice, ...]],
         on_listen: Callable[[str | None], None],
+        *,
+        virtual_layers: tuple[tuple[str, str], ...] = (),
     ) -> None:
         self._on_save = on_save
         self._get_devices = get_devices
@@ -42,6 +48,8 @@ class MacroEditor:
         self._closed = False
         self._learning: str | None = None
         self._devices: tuple[HidDevice, ...] = ()
+        self._virtual_layers = virtual_layers
+        self._scope_ids: tuple[str | None, ...] = ()
 
         self.window = tk.Toplevel(root)
         self.window.title("Macroscope macros")
@@ -87,6 +95,10 @@ class MacroEditor:
         self._name_entry = ttk.Entry(name_row, textvariable=self._name)
         self._name_entry.grid(row=0, column=1, sticky="ew")
         self._name.trace_add("write", self._rename)
+        ttk.Label(name_row, text="Scope:").grid(row=1, column=0, padx=(0, 8), pady=(6, 0))
+        self._scope_combo = ttk.Combobox(name_row, state="readonly")
+        self._scope_combo.grid(row=1, column=1, sticky="ew", pady=(6, 0))
+        self._scope_combo.bind("<<ComboboxSelected>>", self._change_scope)
 
         sequence = ttk.LabelFrame(details, text="Action sequence", padding=8)
         sequence.grid(row=1, column=0, sticky="nsew")
@@ -199,6 +211,48 @@ class MacroEditor:
             self._draft[self._selected]["name"] = self._name.get()
             self._refresh_macros()
 
+    def update_virtual_layers(self, virtual_layers: tuple[tuple[str, str], ...]) -> None:
+        """Refresh scope names without changing any saved or draft assignments."""
+        if self._closed:
+            return
+        self._virtual_layers = virtual_layers
+        self._refresh_scope()
+
+    def _refresh_scope(self) -> None:
+        selected_scope = (
+            self._draft[self._selected].get("virtual_layer")
+            if self._selected is not None else None
+        )
+        ids: list[str | None] = [None]
+        labels = ["Global fallback"]
+        for layer_id, name in self._virtual_layers:
+            ids.append(layer_id)
+            labels.append(f"Virtual: {name}")
+        if selected_scope not in ids:
+            ids.append(selected_scope)
+            labels.append("Missing virtual layer — choose a scope to reassign")
+        self._scope_ids = tuple(ids)
+        self._scope_combo.configure(
+            values=labels,
+            state="readonly" if self._selected is not None else "disabled",
+        )
+        self._scope_combo.current(ids.index(selected_scope))
+
+    def _change_scope(self, _event: tk.Event) -> None:
+        if self._selected is None:
+            return
+        index = self._scope_combo.current()
+        if not 0 <= index < len(self._scope_ids):
+            return
+        self._stop_learning()
+        scope = self._scope_ids[index]
+        draft = self._draft[self._selected]
+        if scope is None:
+            draft.pop("virtual_layer", None)
+        else:
+            draft["virtual_layer"] = scope
+        self._refresh_scope()
+
     def _select_macro(self, _event: tk.Event) -> None:
         selection = self._macro_list.curselection()
         if selection and selection[0] != self._selected:
@@ -213,6 +267,7 @@ class MacroEditor:
         self._name.set(self._draft[index]["name"] if index is not None else "")
         self._loading = False
         self._name_entry.configure(state="normal" if index is not None else "disabled")
+        self._refresh_scope()
         self._delete_macro_button.configure(state="normal" if index is not None else "disabled")
         self._action_buttons[0].configure(state="normal" if index is not None else "disabled")
         self._select(self._macro_list, index)
@@ -427,12 +482,12 @@ class MacroEditor:
             return
         trigger = {"device": device, "report": report.hex()}
         selected = self._selected
+        scope = self._draft[selected].get("virtual_layer")
         self._stop_learning()
         for index, macro in enumerate(self._draft):
-            if any(
-                binding["device"] == device and bytes.fromhex(binding["report"]) == report
-                for binding in macro["triggers"]
-            ):
+            if macro.get("virtual_layer") != scope:
+                continue
+            if trigger in macro["triggers"]:
                 if index != selected:
                     self._error(f'This key already belongs to “{macro["name"]}”. Remove that binding first.')
                 else:

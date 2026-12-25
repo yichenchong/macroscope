@@ -106,7 +106,8 @@ class Overlay:
         width = max(grid_width + 2 * inset, self._px(392 if frame.pinned else 305))
         height = top + grid_height + footer_height
 
-        self._label(self.panel, "MACROSCOPE  /  LAYER MAP", 8, color=_MUTED, bold=True).place(
+        caption = "VIRTUAL LAYER" if layer.virtual_id is not None else "LAYER MAP"
+        self._label(self.panel, f"MACROSCOPE  /  {caption}", 8, color=_MUTED, bold=True).place(
             x=inset, y=self._px(11), anchor="nw",
         )
         self._label(self.panel, "ACTIVE" if frame.shown == frame.active else "PREVIEW", 8,

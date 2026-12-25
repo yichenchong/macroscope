@@ -145,9 +145,18 @@ class Macroscope:
             if device == self._learning:
                 self._guard_report(self.macro_editor.receive, device, report)
         elif self.editor is None:
-            macro = self._triggers.get((device, report))
-            if macro is not None:
-                self._guard_report(self.player.play, macro)
+            matches = self._triggers.get((device, report))
+            if matches is not None:
+                self._guard_report(self._play_report, matches)
+
+    def _play_report(self, matches: dict[str | None, Macro]) -> None:
+        # Use the layer after any earlier switch shortcut in the same event batch.
+        scope = self.session.virtual_id
+        macro = matches.get(scope)
+        if macro is None and scope is not None:
+            macro = matches.get(None)
+        if macro is not None:
+            self.player.play(macro)
 
     def _listen_for_key(self, device: str | None) -> None:
         if self._closed:
@@ -170,11 +179,16 @@ class Macroscope:
         self.player.cancel()
         self.macro_editor = open_macros(
             self.root, self.macro_data, self.apply_macros, self.desktop.hid.devices, self._listen_for_key,
+            virtual_layers=self.session.config.virtual_options(),
         )
         self.macro_editor.window.bind("<Destroy>", self._editor_closed, add="+")
         self._rescan_hid()
 
     def apply_macros(self, macros: tuple[Macro, ...]) -> None:
+        available = {layer.virtual_id for layer in self.session.config.layers}
+        for macro in macros:
+            if macro.virtual_layer_id is not None and macro.virtual_layer_id not in available:
+                raise ValueError(f"{macro.name}: the virtual layer is missing. Choose another macro scope.")
         save_macros(self.macros_path, macros)
         self._set_macros(macros)
         self._hid_epoch += 1
@@ -190,7 +204,10 @@ class Macroscope:
         self._rescan_hid()
 
     def hotkey(self, key: Hotkey) -> None:
+        previous = self.session.virtual_id
         self.session.trigger(key, monotonic())
+        if self.session.virtual_id != previous:
+            self.player.cancel()
         self.refresh()
 
     def pin(self) -> None:
@@ -244,9 +261,20 @@ class Macroscope:
             self._rescan_hid()
 
     def apply_settings(self, config: Config) -> None:
+        old_virtual = dict(self.session.config.virtual_options())
+        options = config.virtual_options()
+        removed = old_virtual.keys() - {identifier for identifier, _ in options}
+        for macro in self.macro_data:
+            scope = macro.virtual_layer_id
+            if scope is not None and scope in removed:
+                name = old_virtual[scope]
+                raise ValueError(f"{macro.name} uses virtual layer {name!r}. Change its macro scope before removing the layer.")
         with self.desktop.updating_hotkeys(config.bindings()):
             save_config(self.path, config)
+        self._hid_epoch += 1
         self.session.configure(config)
+        if self.macro_editor is not None:
+            self.macro_editor.update_virtual_layers(options)
         self.refresh()
 
     def close(self) -> None:

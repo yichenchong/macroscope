@@ -26,10 +26,10 @@ class MacroTests(unittest.TestCase):
             save_macros(path, macros)
             restored = load_macros(path)
         triggers = trigger_index(restored)
-        self.assertEqual(triggers["pad-a", b"\x01M\0"].steps,
+        self.assertEqual(triggers["pad-a", b"\x01M\0"][None].steps,
                          (Shortcut(Hotkey(2, ord("K"))), Wait(120), Text(" Café\nsecond line ")))
-        self.assertIs(triggers["pad-a", b"\x01M\0"], triggers["pad-a", b"\x02M\0"])
-        self.assertEqual(triggers["pad-b", b"\x01M\0"].steps, (Shortcut(Hotkey(0, 0x7B)),))
+        self.assertIs(triggers["pad-a", b"\x01M\0"][None], triggers["pad-a", b"\x02M\0"][None])
+        self.assertEqual(triggers["pad-b", b"\x01M\0"][None].steps, (Shortcut(Hotkey(0, 0x7B)),))
         self.assertNotIn(("pad-a", b"\x03M\0"), triggers)
         self.assertNotIn(("pad-c", b"\x01M\0"), triggers)
         with self.assertRaisesRegex(ValueError, "reserves F12"):
@@ -42,6 +42,25 @@ class MacroTests(unittest.TestCase):
                 {"name": "First", "steps": [step], "triggers": [{"device": "Pad", "report": "0A 22"}]},
                 {"name": "Second", "steps": [step], "triggers": [{"device": "pad", "report": "0a22"}]},
             ])
+
+    def test_same_report_keeps_independent_scopes_after_save(self):
+        def macro(name, scope=None):
+            return {
+                "name": name, "virtual_layer": scope,
+                "steps": [{"kind": "text", "value": name}],
+                "triggers": [{"device": "Pad", "report": "01 4d 00"}],
+            }
+
+        macros = macros_from_data([macro("Global"), macro("Copy", "edit"), macro("Mute", "audio")])
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "macros.json"
+            save_macros(path, macros)
+            routes = trigger_index(load_macros(path))["pad", b"\x01M\0"]
+        self.assertEqual({scope: item.steps for scope, item in routes.items()}, {
+            None: (Text("Global"),), "edit": (Text("Copy"),), "audio": (Text("Mute"),),
+        })
+        with self.assertRaisesRegex(ValueError, "already assigned to 'Copy'"):
+            macros_from_data([macro("Copy", "edit"), macro("Paste", "edit")])
 
     def test_unassigned_draft_is_valid_but_invalid_wait_and_empty_report_are_not(self):
         macro = {"name": "Draft", "steps": [{"kind": "wait", "value": 10}]}

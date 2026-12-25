@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import tkinter as tk
 from tkinter import messagebox, ttk
+from uuid import uuid4
 
 from .settings import Config, config_from_dict, config_to_dict
 
@@ -43,7 +44,11 @@ class _SettingsEditor:
         self.layer_duration = tk.StringVar(
             self.window, str(initial["layer_duration_ms"])
         )
+        self.next_virtual_hotkey = tk.StringVar(
+            self.window, str(initial.get("next_virtual_hotkey", ""))
+        )
         self.layer_name = tk.StringVar(self.window)
+        self.layer_kind = tk.StringVar(self.window)
         self.layer_signal = tk.StringVar(self.window)
 
         body = ttk.Frame(self.window, padding=16)
@@ -70,17 +75,26 @@ class _SettingsEditor:
         ttk.Radiobutton(
             mode_frame, text="While held", variable=self.show_mode, value="hold"
         ).grid(row=0, column=1)
-        ttk.Label(global_frame, text="Show duration (ms):").grid(
+        ttk.Label(global_frame, text="Durations (ms):").grid(
             row=2, column=0, sticky="w", padx=(0, 12), pady=(0, 8)
         )
-        ttk.Entry(global_frame, textvariable=self.show_duration, width=12).grid(
-            row=2, column=1, sticky="w", pady=(0, 8)
+        durations = ttk.Frame(global_frame)
+        durations.grid(row=2, column=1, sticky="w", pady=(0, 8))
+        ttk.Label(durations, text="Show:").grid(row=0, column=0, padx=(0, 6))
+        ttk.Entry(durations, textvariable=self.show_duration, width=8).grid(
+            row=0, column=1, padx=(0, 16)
         )
-        ttk.Label(global_frame, text="Layer switch duration (ms):").grid(
+        ttk.Label(durations, text="Layer switch:").grid(
+            row=0, column=2, padx=(0, 6)
+        )
+        ttk.Entry(durations, textvariable=self.layer_duration, width=8).grid(
+            row=0, column=3
+        )
+        ttk.Label(global_frame, text="Next virtual layer shortcut:").grid(
             row=3, column=0, sticky="w", padx=(0, 12), pady=(0, 8)
         )
-        ttk.Entry(global_frame, textvariable=self.layer_duration, width=12).grid(
-            row=3, column=1, sticky="w", pady=(0, 8)
+        ttk.Entry(global_frame, textvariable=self.next_virtual_hotkey).grid(
+            row=3, column=1, sticky="ew", pady=(0, 8)
         )
         ttk.Label(
             global_frame,
@@ -97,9 +111,15 @@ class _SettingsEditor:
         layers_frame.grid(row=1, column=0, sticky="nsew")
         layers_frame.columnconfigure(1, weight=1)
         layers_frame.rowconfigure(1, weight=1)
-        ttk.Label(layers_frame, text="The first layer is the startup layer.").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10)
-        )
+        ttk.Label(
+            layers_frame,
+            text=(
+                "The first physical layer is the startup layer. Virtual settings stay on this PC.\n"
+                "Next cycles only in virtual mode; a physical-layer signal leaves virtual mode."
+            ),
+            justify="left",
+            wraplength=600,
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
 
         sidebar = ttk.Frame(layers_frame)
         sidebar.grid(row=1, column=0, sticky="nsew", padx=(0, 14))
@@ -130,21 +150,25 @@ class _SettingsEditor:
         layer_buttons = ttk.Frame(sidebar)
         layer_buttons.grid(row=1, column=0, sticky="ew", pady=(8, 0))
         layer_buttons.columnconfigure((0, 1), weight=1)
-        ttk.Button(layer_buttons, text="Add", command=self._add).grid(
+        ttk.Button(layer_buttons, text="Add physical", command=self._add).grid(
             row=0, column=0, sticky="ew", padx=(0, 4), pady=(0, 6)
         )
         self.remove_button = ttk.Button(
             layer_buttons, text="Remove", command=self._remove
         )
         self.remove_button.grid(row=0, column=1, sticky="ew", pady=(0, 6))
+        ttk.Button(
+            layer_buttons, text="Add virtual (copy layout)",
+            command=lambda: self._add("virtual"),
+        ).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         self.up_button = ttk.Button(
             layer_buttons, text="Move up", command=lambda: self._move(-1)
         )
-        self.up_button.grid(row=1, column=0, sticky="ew", padx=(0, 4))
+        self.up_button.grid(row=2, column=0, sticky="ew", padx=(0, 4))
         self.down_button = ttk.Button(
             layer_buttons, text="Move down", command=lambda: self._move(1)
         )
-        self.down_button.grid(row=1, column=1, sticky="ew")
+        self.down_button.grid(row=2, column=1, sticky="ew")
 
         details = ttk.Frame(layers_frame)
         details.grid(row=1, column=1, sticky="nsew")
@@ -153,9 +177,21 @@ class _SettingsEditor:
         ttk.Label(details, text="Name:").grid(
             row=0, column=0, sticky="w", padx=(0, 10), pady=(0, 8)
         )
-        self.name_entry = ttk.Entry(details, textvariable=self.layer_name)
-        self.name_entry.grid(row=0, column=1, sticky="ew", pady=(0, 8))
+        identity = ttk.Frame(details)
+        identity.grid(row=0, column=1, sticky="ew", pady=(0, 8))
+        identity.columnconfigure(0, weight=1)
+        self.name_entry = ttk.Entry(identity, textvariable=self.layer_name, width=16)
+        self.name_entry.grid(row=0, column=0, sticky="ew")
         self.name_entry.bind("<FocusOut>", lambda event: self._store_selected())
+        ttk.Label(identity, text="Kind:").grid(row=0, column=1, padx=(8, 4))
+        self.kind_combo = ttk.Combobox(
+            identity, textvariable=self.layer_kind, values=("Physical", "Virtual"),
+            state="readonly", width=8,
+        )
+        self.kind_combo.grid(row=0, column=2)
+        self.kind_combo.bind(
+            "<<ComboboxSelected>>", lambda event: self._store_selected()
+        )
         ttk.Label(details, text="Switch shortcut:").grid(
             row=1, column=0, sticky="w", padx=(0, 10), pady=(0, 8)
         )
@@ -218,6 +254,9 @@ class _SettingsEditor:
             return
         layer = self.layers[self.selected]
         layer["name"] = self.layer_name.get()
+        layer["kind"] = self.layer_kind.get().lower()
+        if layer["kind"] == "virtual" and not layer.get("virtual_id"):
+            layer["virtual_id"] = uuid4().hex
         layer["signal"] = self.layer_signal.get()
         layer["layout"] = self.layout_text.get("1.0", "end-1c")
         label = self._layer_label(self.selected)
@@ -230,7 +269,8 @@ class _SettingsEditor:
 
     def _layer_label(self, index: int) -> str:
         name = self.layers[index]["name"].strip() or "(unnamed)"
-        return f"{index + 1}. {name}"
+        kind = " (Virtual)" if self.layers[index].get("kind") == "virtual" else ""
+        return f"{index + 1}. {name}{kind}"
 
     def _refresh_layers(self, selected: int | None) -> None:
         self.loading = True
@@ -251,9 +291,11 @@ class _SettingsEditor:
         enabled = self.selected is not None
         self.name_entry.configure(state="normal" if enabled else "disabled")
         self.signal_entry.configure(state="normal" if enabled else "disabled")
+        self.kind_combo.configure(state="readonly" if enabled else "disabled")
         self.layout_text.configure(state="normal")
         layer = self.layers[self.selected] if enabled else None
         self.layer_name.set(layer["name"] if layer else "")
+        self.layer_kind.set(layer.get("kind", "physical").title() if layer else "")
         self.layer_signal.set(layer["signal"] if layer else "")
         self.layout_text.delete("1.0", tk.END)
         self.layout_text.insert("1.0", layer["layout"] if layer else "")
@@ -281,15 +323,25 @@ class _SettingsEditor:
         self.selected = selection[0]
         self._load_selected()
 
-    def _add(self) -> None:
+    def _add(self, kind: str = "physical") -> None:
         self._store_selected()
         names = {layer["name"] for layer in self.layers}
         number = len(self.layers) + 1
-        while f"Layer {number}" in names:
+        prefix = "Virtual layer" if kind == "virtual" else "Layer"
+        while f"{prefix} {number}" in names:
             number += 1
-        self.layers.append(
-            {"name": f"Layer {number}", "signal": "", "layout": ""}
+        layout = (
+            self.layers[self.selected]["layout"]
+            if kind == "virtual" and self.selected is not None
+            else ""
         )
+        layer = {
+            "name": f"{prefix} {number}", "signal": "", "layout": layout,
+            "kind": kind,
+        }
+        if kind == "virtual":
+            layer["virtual_id"] = uuid4().hex
+        self.layers.append(layer)
         self._refresh_layers(len(self.layers) - 1)
         self.name_entry.focus_set()
         self.name_entry.selection_range(0, tk.END)
@@ -328,7 +380,15 @@ class _SettingsEditor:
             "show_mode": self.show_mode.get(),
             "show_duration_ms": self.show_duration.get(),
             "layer_duration_ms": self.layer_duration.get(),
-            "layers": [dict(layer) for layer in self.layers],
+            "next_virtual_hotkey": self.next_virtual_hotkey.get(),
+            "layers": [
+                {
+                    key: value
+                    for key, value in layer.items()
+                    if key != "virtual_id" or layer.get("kind") == "virtual"
+                }
+                for layer in self.layers
+            ],
         }
 
     def _save(self, event: tk.Event | None = None) -> str:
