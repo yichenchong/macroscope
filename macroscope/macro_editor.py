@@ -7,8 +7,8 @@ from collections.abc import Callable
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from .macros import Macro, macros_from_data, macros_to_data
-from .raw_hid import HidDevice
+from .hid_identity import HidDevice
+from .macros import Macro, macros_from_data, macros_to_data, rebind_macro_data
 
 
 def open_macros(
@@ -48,6 +48,7 @@ class MacroEditor:
         self._closed = False
         self._learning: str | None = None
         self._devices: tuple[HidDevice, ...] = ()
+        self._rebind_window: tk.Toplevel | None = None
         self._virtual_layers = virtual_layers
         self._scope_ids: tuple[str | None, ...] = ()
 
@@ -168,6 +169,9 @@ class MacroEditor:
             learn_buttons, text="Remove binding", command=self._remove_binding
         )
         self._remove_binding_button.pack(side="left")
+        ttk.Button(
+            learn_buttons, text="Rebind device…", command=self._rebind_device
+        ).pack(side="left", padx=(8, 0))
         ttk.Label(details, textvariable=self._status, wraplength=500).grid(
             row=3, column=0, sticky="w", pady=(8, 0)
         )
@@ -406,60 +410,220 @@ class MacroEditor:
             self._refresh_steps()
             self._show_step(target)
 
-    def _device_path(self) -> str | None:
+    def _device_key(self) -> str | None:
         index = self._device_combo.current()
-        return self._devices[index].path if 0 <= index < len(self._devices) else None
+        return self._devices[index].key if 0 <= index < len(self._devices) else None
 
-    def refresh_devices(self) -> None:
+    @staticmethod
+    def _device_labels(devices: tuple[HidDevice, ...]) -> list[str]:
+        counts = Counter(device.label for device in devices)
+        labels = []
+        for device in devices:
+            identity = (
+                "port-dependent, ambiguous" if device.ambiguous
+                else "serial identity" if device.stable_id
+                else "port-dependent"
+            )
+            label = f"{device.label} ({identity})"
+            if counts[device.label] > 1:
+                label += f" — {device.path}"
+            labels.append(label)
+        return labels
+
+    def _connected_labels(self) -> dict[str, str]:
+        labels = {}
+        for device, label in zip(self._devices, self._device_labels(self._devices)):
+            labels[device.path] = label
+            labels[device.key] = label
+        return labels
+
+    def refresh_devices(self, devices: tuple[HidDevice, ...] | None = None) -> None:
+        """Refresh on the Tk thread, optionally using a worker's completed scan."""
         if self._closed:
             return
-        old_path = self._device_path()
-        try:
-            devices = self._get_devices()
-        except OSError as error:
-            devices = ()
-            self._status.set(f"Cannot list devices: {error}")
-        if self._learning and not any(device.path == self._learning for device in devices):
+        old_key = self._device_key()
+        error_text = None
+        if devices is None:
+            try:
+                devices = self._get_devices()
+            except OSError as error:
+                devices = ()
+                error_text = f"Cannot list devices: {error}"
+        if self._learning and not any(device.key == self._learning for device in devices):
             self._stop_learning()
-            self._status.set("The selected pad was disconnected. Reconnect it and select it again.")
+            self._status.set("The selected pad is unavailable. Select a connected pad before learning.")
         self._devices = devices
-        counts = Counter(device.label for device in devices)
-        labels = [
-            f"{device.label} (device {index + 1})" if counts[device.label] > 1 else device.label
-            for index, device in enumerate(devices)
-        ]
-        self._device_combo.configure(values=labels)
-        selected = next((i for i, device in enumerate(devices) if device.path == old_path), None)
+        self._device_combo.configure(values=self._device_labels(devices))
+        selected = next((i for i, device in enumerate(devices) if device.key == old_key), None)
         if selected is not None:
             self._device_combo.current(selected)
-        elif devices:
+        elif devices and old_key is None:
             self._device_combo.current(0)
         else:
-            self._device_combo.set("No connected pads")
+            self._device_combo.set("Select a connected pad" if devices else "No connected pads")
+        if error_text is not None:
+            self._status.set(error_text)
         self._update_learning_controls()
         self._refresh_bindings()
+
+    def _rebind_device(self) -> None:
+        if self._rebind_window is not None and self._rebind_window.winfo_exists():
+            self._rebind_window.lift()
+            return
+        self._store_step()
+        self._stop_learning()
+        self.refresh_devices()
+        sources: dict[str, list[tuple[int, int]]] = {}
+        for index, macro in enumerate(self._draft):
+            counts = Counter(trigger["device"] for trigger in macro["triggers"])
+            for source, count in counts.items():
+                sources.setdefault(source, []).append((index, count))
+        if not sources:
+            self._status.set("There are no device bindings to rebind.")
+            return
+
+        dialog = tk.Toplevel(self.window)
+        self._rebind_window = dialog
+        dialog.title("Rebind device")
+        dialog.transient(self.window)
+        dialog.columnconfigure(0, weight=1)
+        body = ttk.Frame(dialog, padding=12)
+        body.grid(sticky="nsew")
+        body.columnconfigure(0, weight=1)
+        ttk.Label(
+            body,
+            text="Move every binding from one device to another, across all macros and scopes.\n"
+                 "Changes are staged until you click Save in the macro editor.",
+            wraplength=620, justify="left",
+        ).grid(row=0, column=0, sticky="w")
+        labels = self._connected_labels()
+        source_ids = tuple(sources)
+        source_labels = []
+        source_details = []
+        layer_names = dict(self._virtual_layers)
+        for source, entries in sources.items():
+            total = sum(count for _, count in entries)
+            label = labels.get(source, "Disconnected pad")
+            source_labels.append(
+                f"{label} — {total} binding(s), {len(entries)} macro(s) — {source}"
+            )
+            names = []
+            for index, count in entries:
+                macro = self._draft[index]
+                scope = macro.get("virtual_layer")
+                scope_label = (
+                    "Global fallback" if scope is None
+                    else f"Virtual: {layer_names.get(scope, scope)}"
+                )
+                names.append(
+                    f'#{index + 1} {macro["name"] or "(unnamed macro)"} '
+                    f'[{scope_label}]: {count}'
+                )
+            source_details.append(f"Saved device: {source}\n" + "\n".join(names))
+        ttk.Label(body, text="Existing binding source:").grid(
+            row=1, column=0, sticky="w", pady=(12, 4)
+        )
+        source_combo = ttk.Combobox(body, state="readonly", values=source_labels, width=75)
+        source_combo.grid(row=2, column=0, sticky="ew")
+        detail = tk.StringVar(dialog)
+        ttk.Label(body, textvariable=detail, wraplength=620, justify="left").grid(
+            row=3, column=0, sticky="w", pady=(4, 8)
+        )
+
+        def show_source(_event: tk.Event | None = None) -> None:
+            index = source_combo.current()
+            detail.set(source_details[index] if index >= 0 else "")
+
+        source_combo.bind("<<ComboboxSelected>>", show_source)
+        current_sources = (
+            {trigger["device"] for trigger in self._draft[self._selected]["triggers"]}
+            if self._selected is not None else set()
+        )
+        source_combo.current(next(
+            (i for i, source in enumerate(source_ids) if source in current_sources), 0
+        ))
+        show_source()
+        ttk.Label(body, text="Connected target:").grid(row=4, column=0, sticky="w")
+        target_combo = ttk.Combobox(body, state="readonly", width=75)
+        target_combo.grid(row=5, column=0, sticky="ew", pady=(4, 8))
+        target_keys: list[str] = []
+
+        def update_targets(selected: str | None) -> None:
+            target_keys[:] = [device.key for device in self._devices]
+            target_combo.configure(values=self._device_labels(self._devices))
+            if selected in target_keys:
+                target_combo.current(target_keys.index(selected))
+            else:
+                target_combo.set("Select a connected target" if target_keys else "No connected pads")
+
+        update_targets(None)
+        result = tk.StringVar(dialog)
+        ttk.Label(body, textvariable=result, wraplength=620, justify="left").grid(
+            row=6, column=0, sticky="w"
+        )
+
+        def close() -> None:
+            self._rebind_window = None
+            dialog.destroy()
+
+        def apply() -> None:
+            source_index = source_combo.current()
+            target_index = target_combo.current()
+            if source_index < 0 or target_index < 0:
+                result.set("Choose an existing binding source and a connected target.")
+                return
+            source = source_ids[source_index]
+            target = target_keys[target_index]
+            # Rescan at the point of mutation, never trust the dialog's old inventory.
+            self.refresh_devices()
+            update_targets(target)
+            if target not in target_keys:
+                result.set("The target is no longer available. Choose a connected target and try again.")
+                return
+            if source == target:
+                result.set("Source and target are the same device. Choose a different target.")
+                return
+            self._store_step()
+            try:
+                moved = rebind_macro_data(self._draft, source, target)
+            except ValueError as error:
+                result.set(f"Cannot rebind: {error}")
+                return
+            self._refresh_bindings()
+            self._status.set(
+                f"Rebound {moved} binding(s). Changes are staged; click Save to keep them."
+            )
+            close()
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=7, column=0, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="Cancel", command=close).pack(side="right")
+        ttk.Button(buttons, text="Apply Rebind", command=apply).pack(side="right", padx=(0, 8))
+        dialog.protocol("WM_DELETE_WINDOW", close)
+        dialog.grab_set()
+        source_combo.focus_set()
 
     def _device_changed(self, _event: tk.Event) -> None:
         self._stop_learning()
         self._update_learning_controls()
 
     def _update_learning_controls(self) -> None:
-        enabled = self._selected is not None and self._device_path() is not None
+        enabled = self._selected is not None and self._device_key() is not None
         self._learn_button.configure(state="normal" if enabled and not self._learning else "disabled")
         self._stop_button.configure(state="normal" if self._learning else "disabled")
         self._remove_binding_button.configure(state="normal" if self._selected is not None else "disabled")
 
     def _learn(self) -> None:
-        path = self._device_path()
-        if self._selected is None or path is None:
+        key = self._device_key()
+        if self._selected is None or key is None:
             return
         self._stop_learning()
         try:
-            self._on_listen(path)
+            self._on_listen(key)
         except OSError as error:
             self._error(f"Cannot listen to this pad: {error}")
             return
-        self._learning = path
+        self._learning = key
         self._status.set("Listening… press one key on the selected pad, or click Stop learning.")
         self._update_learning_controls()
 
@@ -478,7 +642,10 @@ class MacroEditor:
 
     def receive(self, device: str, report: bytes) -> None:
         """Consume a learned report on the Tk thread, never a native callback."""
-        if self._closed or self._learning != device or self._selected is None:
+        if (
+            self._closed or self._learning != device or self._selected is None
+            or self._device_key() != device
+        ):
             return
         trigger = {"device": device, "report": report.hex()}
         selected = self._selected
@@ -503,7 +670,7 @@ class MacroEditor:
         self._bindings.delete(0, tk.END)
         if self._selected is None:
             return
-        labels = dict(zip((device.path for device in self._devices), self._device_combo.cget("values")))
+        labels = self._connected_labels()
         for number, trigger in enumerate(self._draft[self._selected]["triggers"], 1):
             label = labels.get(trigger["device"], "Disconnected pad")
             self._bindings.insert(tk.END, f"Key {number} — {label}")

@@ -1,286 +1,149 @@
-"""Application controller; Tk timers and native messages run on one thread."""
+"""Tk front end. Input and macro execution live on the native worker."""
 
 import os
 import tkinter as tk
-from collections import deque
-from collections.abc import Callable
 from functools import partial
 from pathlib import Path
-from time import monotonic
+from threading import Lock
 from tkinter import messagebox
-from typing import ParamSpec
 
 from .editor import open_settings
+from .hid_identity import HidDevice
+from .input_runtime import InputEvents, InputRuntime, InputThread
 from .macro_editor import MacroEditor, open_macros
-from .macros import Macro, load_macros, save_macros, trigger_index
+from .macros import Macro
 from .overlay import Overlay
-from .player import MacroPlayer
-from .session import Presentation, Session
-from .settings import DEFAULT_CONFIG, Config, Hotkey, load_config, save_config
-from .startup import set_startup_enabled, single_instance, startup_enabled
-from .windows import WindowsDesktop, prepare_desktop
-from .windows_keys import WindowsKeys
-
-
-_P = ParamSpec("_P")
+from .session import Presentation
+from .settings import Config
+from .startup import single_instance
+from .tk_mailbox import TkMailbox
+from .windows import prepare_desktop
 
 
 class Macroscope:
     def __init__(self, root: tk.Tk, path: Path) -> None:
         self.root = root
-        self.path = path
-        self.refresh_job: str | None = None
-        self.frame: Presentation | None = None
         self.editor: tk.Toplevel | None = None
         self.macro_editor: MacroEditor | None = None
-        self.pending: deque[Callable[[], None]] = deque()
-        self._learning: str | None = None
-        self._hid_epoch = 0
-        self._rescan_pending = False
-        self._closed = False
-        warnings = []
-        try:
-            config = load_config(path)
-        except (ValueError, OSError) as exc:
-            config = DEFAULT_CONFIG
-            warnings.append(f"Could not load {path}:\n{exc}\nUsing the example layout until you save settings.")
-        self.macros_path = path.with_name("macros.json")
-        try:
-            macro_data = load_macros(self.macros_path)
-        except (ValueError, OSError) as exc:
-            macro_data = ()
-            warnings.append(f"Could not load {self.macros_path}:\n{exc}\nNo host macros are active.")
-        self._set_macros(macro_data)
-        self.session = Session(config)
-        self.overlay = Overlay(root, self.browse, self.follow, self.hide)
-        self.player = MacroPlayer(root, WindowsKeys(), lambda error: self._show_error("Macro did not finish", error))
-        self.desktop = WindowsDesktop(
-            self.defer(self.hotkey), self.defer(self.pin), self.defer(self.hide),
-            self.defer(self.settings), self.defer(root.quit),
-            on_macros=self.defer(self.edit_macros),
-            on_toggle_startup=self.defer(self.toggle_startup),
-            on_report=self._queue_report, on_devices_changed=self._queue_rescan,
-            start_with_windows=startup_enabled(),
+        self._learn_epoch = 0
+        self._closing = False
+        self._frame_lock = Lock()
+        self._next_frame: tuple[Config, Presentation | None] | None = None
+        self.overlay = Overlay(
+            root, lambda direction: self.input.post(InputRuntime.browse, direction),
+            lambda: self.input.post(InputRuntime.follow), lambda: self.input.post(InputRuntime.hide),
         )
-        with self.desktop.updating_hotkeys(config.bindings(), allow_unavailable=True) as unavailable:
-            if unavailable:
-                shortcuts = ", ".join(map(str, unavailable))
-                warnings.append(f"Windows could not register: {shortcuts}. Change these shortcuts in tray settings.")
+        self._mailbox = TkMailbox(root)
         try:
-            self._sync_hid()
-        except OSError as error:
-            warnings.append(f"Could not listen to the macro pad: {error}")
-        if warnings:
-            root.after_idle(lambda: messagebox.showwarning("Macroscope", "\n\n".join(warnings), parent=root))
-        root.after(20, self._poll_desktop)
-
-    def defer(self, action: Callable[_P, None]) -> Callable[_P, None]:
-        def enqueue(*args: _P.args, **kwargs: _P.kwargs) -> None:
-            # A native window procedure can run inside Tcl's Windows message
-            # pump. Don't call into Tk again until we're back in a Tk callback.
-            self.pending.append(partial(action, *args, **kwargs))
-        return enqueue
-
-    def _poll_desktop(self) -> None:
-        self.root.after(20, self._poll_desktop)
-        while self.pending:
-            self.pending.popleft()()
-
-    def _show_error(self, title: str, error: OSError) -> None:
-        owner = self.macro_editor.window if self.macro_editor is not None else self.editor or self.root
-        messagebox.showerror(title, str(error), parent=owner)
-
-    def toggle_startup(self) -> None:
-        enabled = not self.desktop.start_with_windows
-        try:
-            set_startup_enabled(enabled)
-        except OSError as error:
-            self._show_error("Could not change startup", error)
-        else:
-            self.desktop.start_with_windows = enabled
-
-    def _set_macros(self, macros: tuple[Macro, ...]) -> None:
-        self.macro_data = macros
-        self._triggers = trigger_index(macros)
-        self._devices = {device for device, _ in self._triggers}
-
-    def _sync_hid(self) -> None:
-        self._hid_epoch += 1
-        if self.macro_editor is not None:
-            paths = (self._learning,) if self._learning is not None else ()
-        elif self.editor is not None:
-            paths = ()
-        else:
-            paths = self._devices
-        self.desktop.hid.watch(paths)
-
-    def _queue_rescan(self) -> None:
-        if not self._rescan_pending:
-            self._rescan_pending = True
-            self.pending.append(self._rescan_hid)
-
-    def _rescan_hid(self) -> None:
-        self._rescan_pending = False
-        if self._closed:
-            return
-        if self.macro_editor is not None:
-            self.macro_editor.refresh_devices()
-        try:
-            self._sync_hid()
-        except OSError as error:
-            self._show_error("Could not listen to the macro pad", error)
-
-    def _guard_report(self, action: Callable[_P, None], *args: _P.args, **kwargs: _P.kwargs) -> None:
-        epoch = self._hid_epoch
-
-        def deliver() -> None:
-            # Do not deliver a report queued before switching between Learn and execution.
-            if epoch == self._hid_epoch:
-                action(*args, **kwargs)
-
-        self.pending.append(deliver)
-
-    def _queue_report(self, device: str, report: bytes) -> None:
-        if self.macro_editor is not None:
-            if device == self._learning:
-                self._guard_report(self.macro_editor.receive, device, report)
-        elif self.editor is None:
-            matches = self._triggers.get((device, report))
-            if matches is not None:
-                self._guard_report(self._play_report, matches)
-
-    def _play_report(self, matches: dict[str | None, Macro]) -> None:
-        # Use the layer after any earlier switch shortcut in the same event batch.
-        scope = self.session.virtual_id
-        macro = matches.get(scope)
-        if macro is None and scope is not None:
-            macro = matches.get(None)
-        if macro is not None:
-            self.player.play(macro)
-
-    def _listen_for_key(self, device: str | None) -> None:
-        if self._closed:
-            return
-        self._learning = device
-        try:
-            self._sync_hid()
-        except OSError:
-            self._learning = None
+            self.input = InputThread(path, InputEvents(
+                self._post_frame,
+                lambda command: self._mailbox.post(partial(self._command, command)),
+                lambda title, text: self._mailbox.post(partial(self._notice, title, text)),
+                lambda devices: self._mailbox.post(partial(self._devices_changed, devices)),
+                lambda epoch, key, report: self._mailbox.post(partial(self._learned, epoch, key, report)),
+            ))
+        except BaseException:
+            self._mailbox.close()
             raise
 
-    def edit_macros(self) -> None:
-        self.hide()
+    def _post_frame(self, config: Config, frame: Presentation | None) -> None:
+        with self._frame_lock:
+            pending = self._next_frame is not None
+            self._next_frame = (config, frame)
+        if not pending:
+            self._mailbox.post(self._draw_next)
+
+    def _draw_next(self) -> None:
+        with self._frame_lock:
+            config, frame = self._next_frame
+            self._next_frame = None
+        if frame is None:
+            self.overlay.hide()
+        else:
+            self.overlay.show(config, frame)
+
+    def _command(self, command: str) -> None:
+        if command == "settings":
+            self.settings()
+        elif command == "macros":
+            self.edit_macros()
+        elif command == "quit":
+            self.root.quit()
+
+    def _notice(self, title: str, text: str) -> None:
+        owner = self.macro_editor.window if self.macro_editor is not None else self.editor or self.root
+        messagebox.showwarning(title, text, parent=owner)
+
+    def _devices_changed(self, devices: tuple[HidDevice, ...]) -> None:
         if self.macro_editor is not None:
-            window = self.macro_editor.window
-            window.deiconify()
-            window.lift()
-            window.focus_force()
+            self.macro_editor.refresh_devices(devices)
+
+    def _learned(self, epoch: int, key: str, report: bytes) -> None:
+        if self.macro_editor is not None and epoch == self._learn_epoch:
+            self.macro_editor.receive(key, report)
+
+    def _listen_for_key(self, key: str | None) -> None:
+        if not self._closing:
+            self._learn_epoch += 1
+            self.input.call(InputRuntime.listen, key, self._learn_epoch)
+
+    @staticmethod
+    def _focus(window: tk.Toplevel) -> None:
+        window.deiconify()
+        window.lift()
+        window.focus_force()
+
+    def _begin_editing(self) -> None:
+        self.input.post(InputRuntime.hide)
+        self.input.call(InputRuntime.set_editing, True)
+
+    def settings(self) -> None:
+        if self.editor is not None:
+            self._focus(self.editor)
             return
-        self.player.cancel()
+        self._begin_editing()
+        config = self.input.call(lambda runtime: runtime.config)
+        self.editor = open_settings(self.root, config, self.apply_settings)
+        self.editor.bind("<Destroy>", self._editor_closed, add="+")
+
+    def edit_macros(self) -> None:
+        if self.macro_editor is not None:
+            self._focus(self.macro_editor.window)
+            return
+        self._begin_editing()
+        macros, options = self.input.call(lambda runtime: (runtime.macro_data, runtime.config.virtual_options()))
         self.macro_editor = open_macros(
-            self.root, self.macro_data, self.apply_macros, self.desktop.hid.devices, self._listen_for_key,
-            virtual_layers=self.session.config.virtual_options(),
+            self.root, macros, self.apply_macros,
+            lambda: self.input.call(InputRuntime.get_devices), self._listen_for_key,
+            virtual_layers=options,
         )
         self.macro_editor.window.bind("<Destroy>", self._editor_closed, add="+")
-        self._rescan_hid()
-
-    def apply_macros(self, macros: tuple[Macro, ...]) -> None:
-        available = {layer.virtual_id for layer in self.session.config.layers}
-        for macro in macros:
-            if macro.virtual_layer_id is not None and macro.virtual_layer_id not in available:
-                raise ValueError(f"{macro.name}: the virtual layer is missing. Choose another macro scope.")
-        save_macros(self.macros_path, macros)
-        self._set_macros(macros)
-        self._hid_epoch += 1
 
     def _editor_closed(self, event: tk.Event) -> None:
         if self.macro_editor is not None and event.widget == self.macro_editor.window:
             self.macro_editor = None
-            self._learning = None
+            self._learn_epoch += 1
         elif event.widget == self.editor:
             self.editor = None
         else:
             return
-        self._rescan_hid()
+        if not self._closing and self.editor is None and self.macro_editor is None:
+            self.input.post(InputRuntime.set_editing, False)
 
-    def hotkey(self, key: Hotkey) -> None:
-        previous = self.session.virtual_id
-        self.session.trigger(key, monotonic())
-        if self.session.virtual_id != previous:
-            self.player.cancel()
-        self.refresh()
-
-    def pin(self) -> None:
-        self.session.pin()
-        self.refresh()
-
-    def hide(self) -> None:
-        self.session.close()
-        self.refresh()
-
-    def browse(self, direction: int) -> None:
-        self.session.browse(direction)
-        self.refresh()
-
-    def follow(self) -> None:
-        self.session.follow_active()
-        self.refresh()
-
-    def _tick(self) -> None:
-        self.refresh_job = None
-        self.refresh()
-
-    def refresh(self) -> None:
-        if self.refresh_job is not None:
-            self.root.after_cancel(self.refresh_job)
-            self.refresh_job = None
-        if self.session.held is not None and not self.desktop.key_down(self.session.held):
-            self.session.release()
-        now = monotonic()
-        frame = self.session.presentation(now)
-        if frame != self.frame:
-            self.frame = frame
-            if frame is None:
-                self.overlay.hide()
-            else:
-                self.overlay.show(self.session.config, frame)
-        delay = self.session.refresh_ms(now)
-        if delay is not None:
-            self.refresh_job = self.root.after(delay, self._tick)
-
-    def settings(self) -> None:
-        self.hide()
-        if self.editor is not None:
-            self.editor.deiconify()
-            self.editor.lift()
-            self.editor.focus_force()
-        else:
-            self.player.cancel()
-            self.editor = open_settings(self.root, self.session.config, self.apply_settings)
-            self.editor.bind("<Destroy>", self._editor_closed, add="+")
-            self._rescan_hid()
+    def apply_macros(self, macros: tuple[Macro, ...]) -> None:
+        self.input.call(InputRuntime.apply_macros, macros)
 
     def apply_settings(self, config: Config) -> None:
-        old_virtual = dict(self.session.config.virtual_options())
-        options = config.virtual_options()
-        removed = old_virtual.keys() - {identifier for identifier, _ in options}
-        for macro in self.macro_data:
-            scope = macro.virtual_layer_id
-            if scope is not None and scope in removed:
-                name = old_virtual[scope]
-                raise ValueError(f"{macro.name} uses virtual layer {name!r}. Change its macro scope before removing the layer.")
-        with self.desktop.updating_hotkeys(config.bindings()):
-            save_config(self.path, config)
-        self._hid_epoch += 1
-        self.session.configure(config)
+        self.input.call(InputRuntime.apply_settings, config)
         if self.macro_editor is not None:
-            self.macro_editor.update_virtual_layers(options)
-        self.refresh()
+            self.macro_editor.update_virtual_layers(config.virtual_options())
 
     def close(self) -> None:
-        self._closed = True
-        self.player.cancel()
-        self.desktop.close()
+        self._closing = True
+        try:
+            self.input.close()
+        finally:
+            self._mailbox.close()
 
 
 def main() -> None:

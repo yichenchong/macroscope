@@ -41,7 +41,10 @@ Settings are saved to `%LOCALAPPDATA%\Macroscope\settings.json`. Annotations are
 2. Open **Macros** in the tray and click **New**. Add and order **Shortcut**, **Type text**, and **Wait** actions.
 3. Select the pad, click **Learn**, and press the physical key. Repeat to assign another key to the same macro. Click **Save**.
 
-Macroscope learns reports as opaque bytes; you don't need to type a report ID, VID/PID, or byte sequence. It matches the entire learned report **and** the Windows HID interface it came from. A normal keyboard-only pad won't appear in the device list. If Windows gives the pad a new interface path after moving it to a different USB port, re-learn its keys. To reuse a report for different actions, assign the macros to different virtual layers.
+Macroscope learns reports as opaque bytes; you don't need to type a report ID, VID/PID, or byte sequence. It matches the entire learned report and its device. To reuse a report for different actions, assign the macros to different virtual layers.
+
+- **Serial identity:** Macroscope uses an available serial number together with the vendor, product, and HID usage. Those bindings follow the pad across ports. Existing path-based bindings upgrade when the pad is still visible at its saved path and the move has no conflicts.
+- **Port-dependent:** If the pad doesn't expose a serial, or two connected collections report the same identity, Macroscope does not guess. In **Macros → Rebind device…**, select the old device and the connected target, apply the move, then **Save**. This moves all the old device's bindings, including virtual-layer bindings, without relearning reports. The target must still emit those same reports.
 
 Macros are saved in `%LOCALAPPDATA%\Macroscope\macros.json`, not on the pad, and editing them does not require reflashing. Keyboard input goes to the foreground app; Windows may block input into a higher-privilege app. Macros do not run while a Macroscope editor is open. Text is stored in plain JSON, so don't use it to store passwords.
 
@@ -133,3 +136,7 @@ Install Python 3.11+ and NSIS 3 on Windows, then run:
 The output is `dist\Macroscope-Setup.exe`. The **Windows installer** GitHub Actions workflow can also build it on demand. Quit Macroscope from the tray before upgrading or uninstalling. Uninstall removes startup registration and the app but keeps your layouts and macros.
 
 Run tests with `py -m unittest discover -s tests -v` (or `python3 -m unittest discover -s tests -v` on Linux).
+
+## Measure input dispatch
+
+The Win32 input pump and macro playback run on a worker, not in the Tk overlay. To compare it with the old 20 ms Tk poll, close Macroscope and run `py -m benchmarks.input_latency --samples 200` on an interactive Windows desktop. It measures synthetic hotkey injection to dispatch, both idle and while drawing the same overlay. It does not measure USB transit, a macro's configured delays, or screen refresh latency.

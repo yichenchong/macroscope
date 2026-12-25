@@ -9,6 +9,7 @@ import threading
 import traceback
 from typing import Callable, Iterable, Iterator
 
+from .hid_identity import HidDevice
 from .raw_hid import WM_DEVICECHANGE, WM_INPUT, RawHid
 from .settings import Hotkey
 
@@ -38,6 +39,22 @@ class _WindowClass(ctypes.Structure):
         ("hbrBackground", _HANDLE),
         ("lpszMenuName", ctypes.c_wchar_p),
         ("lpszClassName", ctypes.c_wchar_p),
+    ]
+
+
+class _Point(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
+
+
+class _Message(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", _HANDLE),
+        ("message", _UINT),
+        ("wParam", _WPARAM),
+        ("lParam", _LPARAM),
+        ("time", _DWORD),
+        ("pt", _Point),
+        ("lPrivate", _DWORD),
     ]
 
 
@@ -73,6 +90,8 @@ class _NotifyIconData(ctypes.Structure):
 
 _WM_HOTKEY = 0x0312
 _WM_TRAY = 0x8001
+_WM_ACTION = 0x8002
+_WM_TIMER = 0x0113
 _MOD_NOREPEAT = 0x4000
 
 
@@ -116,6 +135,13 @@ class _Win32:
             ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, _HANDLE, ctypes.c_void_p,
         )
         self.PostMessage = _bind(self.user, "PostMessageW", _BOOL, _HANDLE, _UINT, _WPARAM, _LPARAM)
+        self.GetMessage = _bind(self.user, "GetMessageW", _BOOL, ctypes.POINTER(_Message), _HANDLE, _UINT, _UINT)
+        self.TranslateMessage = _bind(self.user, "TranslateMessage", _BOOL, ctypes.POINTER(_Message))
+        self.DispatchMessage = _bind(self.user, "DispatchMessageW", _LRESULT, ctypes.POINTER(_Message))
+        self.PostQuitMessage = _bind(self.user, "PostQuitMessage", None, ctypes.c_int32)
+        self.EndMenu = _bind(self.user, "EndMenu", _BOOL)
+        self.SetTimer = _bind(self.user, "SetTimer", _WPARAM, _HANDLE, _WPARAM, _UINT, ctypes.c_void_p)
+        self.KillTimer = _bind(self.user, "KillTimer", _BOOL, _HANDLE, _WPARAM)
 
 
 def _error(operation: str) -> OSError:
@@ -138,10 +164,11 @@ def prepare_desktop() -> None:
 
 
 class WindowsDesktop:
-    """Own native resources on the constructing (Tk) thread.
+    """Own native resources and callbacks on the constructing thread.
 
-    Tk's Windows event loop dispatches this hidden window's messages. Callbacks
-    must queue UI work without calling into Tk from the window procedure.
+    Run a dedicated native pump with run(), or let an existing Windows event
+    loop (including Tk's) dispatch this hidden window. No callback may call Tk
+    from a dedicated pump thread; queue UI work instead.
     """
 
     def __init__(
@@ -154,8 +181,9 @@ class WindowsDesktop:
         *,
         on_macros: Callable[[], None],
         on_toggle_startup: Callable[[], None],
-        on_report: Callable[[str, bytes], None],
+        on_report: Callable[[HidDevice, bytes], None],
         on_devices_changed: Callable[[], None],
+        on_menu_open: Callable[[], None],
         start_with_windows: bool,
     ) -> None:
         self._api = _Win32()
@@ -163,6 +191,15 @@ class WindowsDesktop:
         self._on_hotkey = on_hotkey
         self._on_report = on_report
         self._on_devices_changed = on_devices_changed
+        self._on_menu_open = on_menu_open
+        self._menu_open = False
+        self._running = False
+        self._stop_requested = False
+        self._post_lock = threading.Lock()
+        self._actions: dict[int, Callable[[], None]] = {}
+        self._next_action = 1
+        self._timers: dict[int, Callable[[], None]] = {}
+        self._next_timer = 1
         self._menu_callbacks = {
             1: on_open, 2: on_hide, 3: on_settings, 4: on_quit,
             5: on_macros, 6: on_toggle_startup,
@@ -223,6 +260,7 @@ class WindowsDesktop:
 
     @property
     def hid(self) -> RawHid:
+        self._check_thread()
         if self._hid is None:
             raise RuntimeError("Raw HID input is closed")
         return self._hid
@@ -230,6 +268,81 @@ class WindowsDesktop:
     def _check_thread(self) -> None:
         if threading.get_ident() != self._thread:
             raise RuntimeError("WindowsDesktop must be used on its constructing thread")
+
+    def run(self) -> None:
+        """Dispatch native messages on the owner until stop() or WM_QUIT."""
+        self._check_thread()
+        if self._closed:
+            raise RuntimeError("WindowsDesktop is closed")
+        if self._running:
+            raise RuntimeError("WindowsDesktop message pump is already running")
+        if self._stop_requested:
+            return
+        self._running = True
+        message = _Message()
+        try:
+            while True:
+                result = self._api.GetMessage(ctypes.byref(message), None, 0, 0)
+                if result == -1:
+                    raise _error("GetMessageW")
+                if result == 0:
+                    break
+                self._api.TranslateMessage(ctypes.byref(message))
+                self._api.DispatchMessage(ctypes.byref(message))
+        finally:
+            self._running = False
+
+    def stop(self) -> None:
+        """Stop the owner pump; cross-thread callers must use post(stop)."""
+        self._check_thread()
+        if self._stop_requested:
+            return
+        self._stop_requested = True
+        if self._menu_open:
+            self._api.EndMenu()
+        # Do not place WM_QUIT in an external (e.g. Tk) event loop.
+        if self._running:
+            self._api.PostQuitMessage(0)
+
+    def post(self, action: Callable[[], None]) -> None:
+        """Queue owner work from any thread, or raise without accepting it.
+
+        Each accepted action has its own wakeup, so a failed PostMessage cannot
+        strand earlier work. close() cancels work not yet dispatched.
+        """
+        with self._post_lock:
+            if self._closed or self._stop_requested:
+                raise RuntimeError("WindowsDesktop is closing or stopped")
+            identifier = self._next_action
+            self._next_action += 1
+            self._actions[identifier] = action
+            if not self._api.PostMessage(self._hwnd, _WM_ACTION, identifier, 0):
+                del self._actions[identifier]
+                raise _error("PostMessageW")
+
+    def schedule(self, delay_ms: int, action: Callable[[], None]) -> int:
+        """Schedule one owner callback; Windows clamps delays below 10 ms."""
+        self._check_thread()
+        if self._closed or self._stop_requested:
+            raise RuntimeError("WindowsDesktop is closing or stopped")
+        if not 0 <= delay_ms <= 0x7FFFFFFF:
+            raise ValueError("Timer delay must be between 0 and 2147483647 ms")
+        # Never reuse IDs: a queued WM_TIMER after cancellation is harmless.
+        identifier = self._next_timer
+        self._next_timer += 1
+        timer = self._api.SetTimer(self._hwnd, identifier, delay_ms, None)
+        if not timer:
+            raise _error("SetTimer")
+        self._timers[timer] = action
+        return timer
+
+    def cancel_timer(self, identifier: int) -> None:
+        """Cancel an owner timer; unknown/already-fired IDs are harmless."""
+        self._check_thread()
+        if identifier in self._timers:
+            if not self._api.KillTimer(self._hwnd, identifier):
+                raise _error("KillTimer")
+            del self._timers[identifier]
 
     def _add_tray_icon(self) -> None:
         if not self._api.NotifyIcon(0, ctypes.byref(self._icon)):  # NIM_ADD
@@ -241,13 +354,27 @@ class WindowsDesktop:
 
     def _dispatch(self, hwnd: int, message: int, wparam: int, lparam: int) -> int:
         try:
-            if not self._closed:
+            if not self._closed and not self._stop_requested:
+                if message == _WM_ACTION:
+                    with self._post_lock:
+                        action = self._actions.pop(wparam, None)
+                    if action is not None and not self._stop_requested:
+                        action()
+                    return 0
+                if message == _WM_TIMER:
+                    action = self._timers.pop(wparam, None)
+                    if action is not None:
+                        if not self._api.KillTimer(hwnd, wparam):
+                            raise _error("KillTimer")
+                        if not self._stop_requested:
+                            action()
+                    return 0
                 if message == _WM_HOTKEY:
                     key = self._by_id.get(wparam)
                     if key is not None and (lparam >> 16, lparam & 0xF) == (key.vk, key.mods):
                         self._on_hotkey(key)
                     return 0
-                if message == WM_INPUT and self._hid is not None:
+                if message == WM_INPUT and self._hid is not None and not self._menu_open:
                     for device, report in self._hid.read(lparam):
                         self._on_report(device, report)
                     # DefWindowProc owns cleanup of foreground raw input.
@@ -257,7 +384,7 @@ class WindowsDesktop:
                     event = lparam & 0xFFFF  # NOTIFYICON_VERSION_4 packs the icon ID above it
                     if event in (0x0400, 0x0401):  # NIN_SELECT, NIN_KEYSELECT
                         self._menu_callbacks[1]()
-                    elif event == 0x007B:  # WM_CONTEXTMENU
+                    elif event == 0x007B and not self._menu_open:  # WM_CONTEXTMENU
                         x = ctypes.c_int16(wparam & 0xFFFF).value
                         y = ctypes.c_int16((wparam >> 16) & 0xFFFF).value
                         self._show_menu(x, y)
@@ -269,7 +396,8 @@ class WindowsDesktop:
             # ctypes callbacks cannot propagate exceptions across the native
             # ABI. Report them, and always return a defined pointer-sized value.
             traceback.print_exc()
-            return 0
+        # Also required after a report callback fails or menu-time input is
+        # discarded: DefWindowProc releases foreground raw input resources.
         return self._api.DefWindowProc(hwnd, message, wparam, lparam)
 
     def _show_menu(self, x: int, y: int) -> None:
@@ -286,23 +414,29 @@ class WindowsDesktop:
                 flags = 0x0800 if not identifier else 0x0008 if identifier == 6 and self.start_with_windows else 0
                 if not self._api.AppendMenu(menu, flags, identifier, label):
                     raise _error("AppendMenuW")
-            self._api.SetForegroundWindow(self._hwnd)
-            ctypes.set_last_error(0)
-            command = self._api.TrackPopupMenu(
-                menu, 0x0100 | 0x0080 | 0x0002, x, y, 0, self._hwnd, None,
-            )  # TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON
-            if not command and ctypes.get_last_error():
-                raise _error("TrackPopupMenu")
+            self._menu_open = True
+            self._on_menu_open()
+            if not self._closed and not self._stop_requested:
+                self._api.SetForegroundWindow(self._hwnd)
+                ctypes.set_last_error(0)
+                command = self._api.TrackPopupMenu(
+                    menu, 0x0100 | 0x0080 | 0x0002, x, y, 0, self._hwnd, None,
+                )  # TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON
+                if not command and ctypes.get_last_error():
+                    raise _error("TrackPopupMenu")
         finally:
+            self._menu_open = False
             self._api.DestroyMenu(menu)
             # Required by Shell's notification-area menu dismissal convention.
-            self._api.PostMessage(self._hwnd, 0, 0, 0)  # WM_NULL
+            if self._hwnd:
+                self._api.PostMessage(self._hwnd, 0, 0, 0)  # WM_NULL
         callback = self._menu_callbacks.get(command)
-        if callback is not None:
+        if callback is not None and not self._closed and not self._stop_requested:
             callback()
 
     def key_down(self, key: Hotkey) -> bool:
         """Check only the primary key, not the current modifier state."""
+        self._check_thread()
         return bool(self._api.GetAsyncKeyState(key.vk) & 0x8000)
 
     def _unregister(self, key: Hotkey) -> None:
@@ -368,13 +502,23 @@ class WindowsDesktop:
         self._check_thread()
         if self._closed:
             return
-        self._closed = True
+        self.stop()
+        with self._post_lock:
+            self._closed = True
+            self._actions.clear()
         first_error: OSError | None = None
+        for identifier in tuple(self._timers):
+            try:
+                self.cancel_timer(identifier)
+            except OSError as error:
+                if first_error is None:
+                    first_error = error
         if self._hid is not None:
             try:
                 self._hid.close()
             except OSError as error:
-                first_error = error
+                if first_error is None:
+                    first_error = error
             self._hid = None
         for key in tuple(self._bindings):
             try:
@@ -395,6 +539,7 @@ class WindowsDesktop:
                 self._bindings.clear()
                 self._by_id.clear()
                 self._tray_added = False
+                self._timers.clear()
             elif first_error is None:
                 first_error = _error("DestroyWindow")
         if self._registered_class and not self._hwnd:

@@ -2,9 +2,9 @@
 
 Create one backend for the application's native HWND. Forward WM_INPUT's lParam
  to ``read``. On WM_DEVICECHANGE (in particular DBT_DEVICEARRIVAL,
-DBT_DEVICEREMOVECOMPLETE, or DBT_DEVNODES_CHANGED), defer a call to ``watch``
-with the saved paths. Interface notifications are registered here; callers do
-not need to parse their transient lParam. ``devices`` always enumerates afresh.
+DBT_DEVICEREMOVECOMPLETE, or DBT_DEVNODES_CHANGED), defer a call to ``devices``.
+Interface notifications are registered here; callers do not need to parse their
+transient lParam. ``devices`` enumerates afresh and reapplies watched identities.
 
 Raw Input registration is process-wide per usage-page/usage pair: this backend
 must be the application's sole owner of its vendor-defined registrations.
@@ -18,6 +18,8 @@ from dataclasses import dataclass
 import os
 import struct
 from typing import Iterable
+
+from .hid_identity import HidDevice, normalize_device_key, resolve_devices, serial_device_key
 
 
 WM_INPUT = 0x00FF
@@ -96,19 +98,6 @@ class _DeviceInterfaceFilter(ctypes.Structure):
     ]
 
 
-def _normalize_path(path: str) -> str:
-    return path.rstrip("\0").replace("/", "\\").casefold()
-
-
-@dataclass(frozen=True)
-class HidDevice:
-    path: str
-    label: str
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "path", _normalize_path(self.path))
-
-
 def _decode_hid_payload(payload: bytes | bytearray | memoryview) -> tuple[bytes, ...]:
     """Decode RAWHID (two little-endian DWORDs followed by opaque reports).
 
@@ -156,7 +145,11 @@ class RawHid:
         if not hwnd:
             raise ValueError("Raw HID input requires a live native HWND")
         self._hwnd = hwnd
-        self._handles: dict[int, str] = {}
+        self._handles: dict[int, HidDevice] = {}
+        self._wanted: set[str] = set()
+        self._ambiguous_ids: set[str] = set()
+        self._devices: dict[str, HidDevice] = {}
+        self._snapshot: tuple[_Collection, ...] = ()
         self._registrations: set[tuple[int, int]] = set()
         self._closed = False
         self._user = ctypes.WinDLL("user32", use_last_error=True)
@@ -179,6 +172,8 @@ class RawHid:
         self._close_handle = _bind(self._kernel, "CloseHandle", ctypes.c_int32, _HANDLE)
         self._product_string = _bind(self._hid, "HidD_GetProductString", ctypes.c_ubyte,
                                      _HANDLE, ctypes.c_void_p, _DWORD)
+        self._serial_string = _bind(self._hid, "HidD_GetSerialNumberString", ctypes.c_ubyte,
+                                    _HANDLE, ctypes.c_void_p, _DWORD)
         notification = _DeviceInterfaceFilter()
         notification.dbcc_size = ctypes.sizeof(notification)
         notification.dbcc_devicetype = 5  # DBT_DEVTYP_DEVICEINTERFACE
@@ -237,31 +232,52 @@ class RawHid:
             copied = self._info(entry.hDevice, _RIDI_DEVICENAME, name, ctypes.byref(capacity))
             if copied == _UINT_ERROR or copied >= len(name) or not name.value:
                 continue
-            result.append(_Collection(int(entry.hDevice), _normalize_path(name.value),
+            result.append(_Collection(int(entry.hDevice), normalize_device_key(name.value),
                                       int(hid.usUsagePage), int(hid.usUsage),
                                       int(hid.dwVendorId), int(hid.dwProductId)))
         return tuple(result)
 
-    def _label(self, collection: _Collection) -> str:
-        fallback = f"HID VID:{collection.vendor:04X} PID:{collection.product:04X}"
-        # Zero desired access permits product queries without exclusive access.
+    def _identity(self, collection: _Collection) -> tuple[str, str | None]:
+        label = f"HID VID:{collection.vendor:04X} PID:{collection.product:04X}"
+        # Zero access, FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING.
+        # Both descriptors use this temporary handle; no port-derived serials.
         handle = self._open(collection.path, 0, 7, None, 3, 0, None)
         if not handle or handle == ctypes.c_void_p(-1).value:
-            return fallback
+            return label, None
         try:
             product = ctypes.create_unicode_buffer(256)
             if self._product_string(handle, product, ctypes.sizeof(product)):
-                return product.value.strip() or fallback
-            return fallback
+                label = product.value.strip() or label
+            serial = ctypes.create_unicode_buffer(256)
+            stable_id = None
+            if self._serial_string(handle, serial, ctypes.sizeof(serial)):
+                stable_id = serial_device_key(
+                    collection.vendor, collection.product, collection.page,
+                    collection.usage, serial.value,
+                )
+            return label, stable_id
         finally:
             self._close_handle(handle)
 
     def devices(self) -> tuple[HidDevice, ...]:
-        """Return currently attached vendor-defined top-level collections."""
-        devices = {}
-        for collection in self._collections():
-            if collection.path not in devices:
-                devices[collection.path] = HidDevice(collection.path, self._label(collection))
+        """Rescan live collections and reapply the desired identity watches."""
+        try:
+            snapshot = self._collections()
+            candidates = {}
+            for collection in snapshot:
+                if collection.path not in candidates:
+                    label, stable_id = self._identity(collection)
+                    candidates[collection.path] = (collection.path, label, stable_id)
+            devices = resolve_devices(candidates.values(), self._ambiguous_ids)
+        except OSError:
+            # Never keep dispatching stale native handles after a failed scan.
+            self._handles.clear()
+            self._snapshot = ()
+            self._devices = {}
+            raise
+        self._snapshot = snapshot
+        self._devices = devices
+        self._update_watch()
         return tuple(sorted(devices.values(), key=lambda device: (device.label.casefold(), device.path)))
 
     def _registration(self, pair: tuple[int, int], remove: bool) -> None:
@@ -271,15 +287,26 @@ class RawHid:
         if not self._register(ctypes.byref(registration), 1, ctypes.sizeof(registration)):
             raise _error("RegisterRawInputDevices")
 
-    def watch(self, paths: Iterable[str]) -> None:
-        """Rescan and watch only attached paths; absent saved paths are harmless.
+    def watch(self, identities: Iterable[str]) -> None:
+        """Watch paths or stable keys using the latest ``devices`` snapshot.
 
-        Windows registers usage pairs rather than paths. Reports from other
-        collections sharing a registered pair are filtered by their raw handle.
-        Reapply saved paths after WM_DEVICECHANGE, even if they have not changed.
+        Missing identities remain desired for reconnects. Ambiguous serial
+        identities never match; only an explicitly watched legacy path can
+        select those collections.
         """
-        wanted = {_normalize_path(path) for path in paths}
-        selected = tuple(collection for collection in self._collections() if collection.path in wanted) if wanted else ()
+        if self._closed:
+            raise RuntimeError("Raw HID input is closed")
+        self._wanted = {normalize_device_key(identity) for identity in identities}
+        self._update_watch()
+
+    def _update_watch(self) -> None:
+        # Windows registers usage pairs, so filter individual raw handles too.
+        selected = []
+        for collection in self._snapshot:
+            device = self._devices[collection.path]
+            if (device.path in self._wanted
+                    or (not device.ambiguous and device.key in self._wanted)):
+                selected.append(collection)
         pairs = {(collection.page, collection.usage) for collection in selected}
         # Drop stale handles before changing native registrations, including on failure.
         self._handles = {}
@@ -291,10 +318,10 @@ class RawHid:
                 self._registration(pair, False)
                 self._registrations.add(pair)
         finally:
-            self._handles = {collection.handle: collection.path for collection in selected
+            self._handles = {collection.handle: self._devices[collection.path] for collection in selected
                              if (collection.page, collection.usage) in self._registrations}
 
-    def read(self, lparam: int) -> Iterable[tuple[str, bytes]]:
+    def read(self, lparam: int) -> Iterable[tuple[HidDevice, bytes]]:
         """Copy every report in one WM_INPUT, retaining any report ID byte."""
         if self._closed or not self._handles:
             return ()
@@ -313,11 +340,11 @@ class RawHid:
         header = _RawInputHeader.from_buffer(buffer)
         if header.dwType != _RIM_TYPEHID or not header_size + 8 <= header.dwSize <= copied:
             return ()
-        path = self._handles.get(header.hDevice)
-        if path is None:
+        device = self._handles.get(header.hDevice)
+        if device is None:
             return ()
         payload = memoryview(buffer).cast("B")[header_size:header.dwSize]
-        return tuple((path, frame) for frame in _decode_hid_payload(payload))
+        return tuple((device, frame) for frame in _decode_hid_payload(payload))
 
     def close(self) -> None:
         """Unregister input and interface notifications before destroying HWND."""

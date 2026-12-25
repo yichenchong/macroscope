@@ -1,9 +1,11 @@
 """Computer-stored action sequences bound to learned HID reports."""
 
 import json
-from dataclasses import dataclass
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .hid_identity import HidDevice, normalize_device_key
 from .settings import Hotkey, parse_chord
 from .storage import write_json
 
@@ -82,7 +84,7 @@ def _trigger(raw: object, title: str) -> Trigger:
             pass
         else:
             if data:
-                return Trigger(device.strip().casefold(), data)
+                return Trigger(normalize_device_key(device), data)
     raise ValueError(f"{title}: invalid learned key. Remove it and learn the key again.")
 
 
@@ -153,6 +155,90 @@ def trigger_index(macros: tuple[Macro, ...]) -> dict[tuple[str, bytes], dict[str
             else:
                 scopes[macro.virtual_layer_id] = macro
     return index
+
+
+def resolve_macro(
+    primary: dict[str | None, Macro] | None, legacy: dict[str | None, Macro] | None, scope: str | None,
+) -> Macro | None:
+    for candidate in (scope, None) if scope is not None else (None,):
+        first = primary.get(candidate) if primary is not None else None
+        second = legacy.get(candidate) if legacy is not None else None
+        if first is not None and second is not None and first is not second:
+            return None  # A conflicting path and serial binding must not choose one silently.
+        if first is not None or second is not None:
+            return first or second
+    return None
+
+
+_Group = tuple[str, str | None, tuple[Trigger, ...]]
+
+
+def _rebind_plan(
+    groups: tuple[_Group, ...], source: str, target: str,
+) -> tuple[dict[int, tuple[Trigger, ...]], int]:
+    if source == target:
+        return {}, 0
+    owners = {
+        (scope, trigger.report): index
+        for index, (_, scope, triggers) in enumerate(groups)
+        for trigger in triggers
+        if trigger.device == target
+    }
+    changed = {}
+    count = 0
+    for index, (name, scope, triggers) in enumerate(groups):
+        if not any(trigger.device == source for trigger in triggers):
+            continue
+        moved = []
+        for trigger in triggers:
+            if trigger.device != source:
+                moved.append(trigger)
+                continue
+            count += 1
+            key = (scope, trigger.report)
+            owner = owners.get(key)
+            if owner is None:
+                owners[key] = index
+                moved.append(Trigger(target, trigger.report))
+            elif owner != index:
+                raise ValueError(f"{name}: the destination key is already assigned to {groups[owner][0]!r} in the same scope.")
+            # Identical keys in the same macro coalesce.
+        changed[index] = tuple(moved)
+    return changed, count
+
+
+def rebind_macro_data(draft: list[dict], source: str, target: str) -> int:
+    """Stage an all-or-nothing move without validating or touching draft actions."""
+    groups = tuple(
+        (macro["name"], macro.get("virtual_layer"),
+         tuple(_trigger(trigger, macro["name"]) for trigger in macro["triggers"]))
+        for macro in draft
+    )
+    plan, count = _rebind_plan(groups, source, target)
+    for index, triggers in plan.items():
+        draft[index]["triggers"] = [
+            {"device": trigger.device, "report": trigger.report.hex()} for trigger in triggers
+        ]
+    return count
+
+
+def upgrade_device_bindings(macros: tuple[Macro, ...], devices: Iterable[HidDevice]) -> tuple[Macro, ...]:
+    """Promote legacy paths only when their original collection is attached."""
+    paths = {trigger.device for macro in macros for trigger in macro.triggers}
+    for device in devices:
+        if device.stable_id is None or device.path not in paths:
+            continue
+        groups = tuple((macro.name, macro.virtual_layer_id, macro.triggers) for macro in macros)
+        try:
+            plan, _ = _rebind_plan(groups, device.path, device.stable_id)
+        except ValueError:
+            continue  # Keep the existing bindings intact; explicit Rebind can resolve conflicts.
+        if plan:
+            macros = tuple(
+                replace(macro, triggers=plan[index]) if index in plan else macro
+                for index, macro in enumerate(macros)
+            )
+    return macros
 
 
 def load_macros(path: Path) -> tuple[Macro, ...]:
