@@ -9,6 +9,7 @@ import threading
 import traceback
 from typing import Callable, Iterable, Iterator
 
+from .raw_hid import WM_DEVICECHANGE, WM_INPUT, RawHid
 from .settings import Hotkey
 
 
@@ -140,8 +141,7 @@ class WindowsDesktop:
     """Own native resources on the constructing (Tk) thread.
 
     Tk's Windows event loop dispatches this hidden window's messages. Callbacks
-    run on that thread; callers should schedule UI work with ``after_idle`` to
-    avoid reentering Tk while handling native notifications or a tray menu.
+    must queue UI work without calling into Tk from the window procedure.
     """
 
     def __init__(
@@ -151,11 +151,24 @@ class WindowsDesktop:
         on_hide: Callable[[], None],
         on_settings: Callable[[], None],
         on_quit: Callable[[], None],
+        *,
+        on_macros: Callable[[], None],
+        on_toggle_startup: Callable[[], None],
+        on_report: Callable[[str, bytes], None],
+        on_devices_changed: Callable[[], None],
+        start_with_windows: bool,
     ) -> None:
         self._api = _Win32()
         self._thread = threading.get_ident()
         self._on_hotkey = on_hotkey
-        self._menu_callbacks = {1: on_open, 2: on_hide, 3: on_settings, 4: on_quit}
+        self._on_report = on_report
+        self._on_devices_changed = on_devices_changed
+        self._menu_callbacks = {
+            1: on_open, 2: on_hide, 3: on_settings, 4: on_quit,
+            5: on_macros, 6: on_toggle_startup,
+        }
+        self.start_with_windows = start_with_windows
+        self._hid: RawHid | None = None
         self._bindings: dict[Hotkey, int] = {}
         self._by_id: dict[int, Hotkey] = {}
         self._closed = False
@@ -191,6 +204,7 @@ class WindowsDesktop:
             )
             if not self._hwnd:
                 raise _error("CreateWindowExW")
+            self._hid = RawHid(self._hwnd)
             self._icon = _NotifyIconData()
             self._icon.cbSize = ctypes.sizeof(_NotifyIconData)
             self._icon.hWnd = self._hwnd
@@ -206,6 +220,12 @@ class WindowsDesktop:
             except OSError:
                 traceback.print_exc()
             raise
+
+    @property
+    def hid(self) -> RawHid:
+        if self._hid is None:
+            raise RuntimeError("Raw HID input is closed")
+        return self._hid
 
     def _check_thread(self) -> None:
         if threading.get_ident() != self._thread:
@@ -227,6 +247,12 @@ class WindowsDesktop:
                     if key is not None and (lparam >> 16, lparam & 0xF) == (key.vk, key.mods):
                         self._on_hotkey(key)
                     return 0
+                if message == WM_INPUT and self._hid is not None:
+                    for device, report in self._hid.read(lparam):
+                        self._on_report(device, report)
+                    # DefWindowProc owns cleanup of foreground raw input.
+                if message == WM_DEVICECHANGE and wparam in (0x0007, 0x8000, 0x8004):
+                    self._on_devices_changed()
                 if message == _WM_TRAY:
                     event = lparam & 0xFFFF  # NOTIFYICON_VERSION_4 packs the icon ID above it
                     if event in (0x0400, 0x0401):  # NIN_SELECT, NIN_KEYSELECT
@@ -252,13 +278,14 @@ class WindowsDesktop:
             raise _error("CreatePopupMenu")
         command = 0
         try:
-            for identifier, label in ((1, "Show layout"), (2, "Hide overlay"), (3, "Settings...")):
-                if not self._api.AppendMenu(menu, 0, identifier, label):
+            for identifier, label in (
+                (1, "Show layout"), (2, "Hide overlay"), (0, None),
+                (5, "Macros..."), (3, "Settings..."), (6, "Start with Windows"),
+                (0, None), (4, "Exit"),
+            ):
+                flags = 0x0800 if not identifier else 0x0008 if identifier == 6 and self.start_with_windows else 0
+                if not self._api.AppendMenu(menu, flags, identifier, label):
                     raise _error("AppendMenuW")
-            if not self._api.AppendMenu(menu, 0x0800, 0, None):  # MF_SEPARATOR
-                raise _error("AppendMenuW")
-            if not self._api.AppendMenu(menu, 0, 4, "Exit"):
-                raise _error("AppendMenuW")
             self._api.SetForegroundWindow(self._hwnd)
             ctypes.set_last_error(0)
             command = self._api.TrackPopupMenu(
@@ -343,6 +370,12 @@ class WindowsDesktop:
             return
         self._closed = True
         first_error: OSError | None = None
+        if self._hid is not None:
+            try:
+                self._hid.close()
+            except OSError as error:
+                first_error = error
+            self._hid = None
         for key in tuple(self._bindings):
             try:
                 self._unregister(key)

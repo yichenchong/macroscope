@@ -1,0 +1,42 @@
+name: Windows installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Installer version (optional v prefix)
+        required: false
+        default: '0.2.0'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Run tests
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests
+          if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
+      - name: Install NSIS
+        shell: pwsh
+        run: |
+          choco upgrade nsis --version=3.11 --allow-downgrade --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw 'NSIS installation failed.' }
+      - name: Build installer
+        shell: pwsh
+        env:
+          INSTALLER_VERSION: ${{ inputs.version }}
+        run: ./build.ps1 -Version $env:INSTALLER_VERSION
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Macroscope-Setup
+          path: dist/Macroscope-Setup.exe
+          if-no-files-found: error

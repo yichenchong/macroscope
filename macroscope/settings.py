@@ -4,8 +4,9 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import Literal
+
+from .storage import write_json
 
 
 _MODIFIERS = {"Alt": 0x01, "Ctrl": 0x02, "Shift": 0x04, "Win": 0x08}
@@ -16,7 +17,7 @@ _KEYS = {
     "Right": 0x27, "Down": 0x28, "Insert": 0x2D, "Delete": 0x2E,
     **{char: ord(char) for char in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
     **{f"NumPad{i}": 0x60 + i for i in range(10)},
-    **{f"F{i}": 0x6F + i for i in range(1, 25) if i != 12},
+    **{f"F{i}": 0x6F + i for i in range(1, 25)},
     "Semicolon": 0xBA, "Plus": 0xBB, "Comma": 0xBC, "Minus": 0xBD,
     "Period": 0xBE, "Slash": 0xBF, "Backtick": 0xC0, "LeftBracket": 0xDB,
     "Backslash": 0xDC, "RightBracket": 0xDD, "Quote": 0xDE,
@@ -71,14 +72,12 @@ class Config:
         return result
 
 
-def parse_hotkey(value: object, field: str) -> Hotkey | None:
+def parse_chord(value: object, field: str) -> Hotkey | None:
     if not isinstance(value, str):
         raise ValueError(f"{field} must be a shortcut or blank.")
     if not value.strip():
         return None
     *modifiers, key = (part.strip().casefold() for part in value.split("+"))
-    if key == "f12":
-        raise ValueError(f"{field}: Windows reserves F12. Try F13–F24.")
     vk = _KEY_CODES.get(key)
     mods = 0
     for modifier in modifiers:
@@ -89,6 +88,13 @@ def parse_hotkey(value: object, field: str) -> Hotkey | None:
     if vk is None:
         raise ValueError(f"{field}: unknown key in {value!r}. Try F13 or Ctrl+Shift+M.")
     return Hotkey(mods, vk)
+
+
+def parse_hotkey(value: object, field: str) -> Hotkey | None:
+    chord = parse_chord(value, field)
+    if chord is not None and chord.vk == _KEYS["F12"]:
+        raise ValueError(f"{field}: Windows reserves F12. Try F13–F24.")
+    return chord
 
 
 def _duration(value: object, field: str) -> int:
@@ -206,13 +212,4 @@ def load_config(path: Path) -> Config:
 
 
 def save_config(path: Path, config: Config) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    file = NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
-    temporary = Path(file.name)
-    try:
-        with file:
-            json.dump(config_to_dict(config), file, ensure_ascii=False, indent=2)
-            file.write("\n")
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    write_json(path, config_to_dict(config))
